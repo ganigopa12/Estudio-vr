@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Estudio Painting VR Celu</title>
+  <style>
+    body { margin: 0; overflow: hidden; background: #0d0f14; font-family: sans-serif; touch-action: none; }
+    video { display: none; }
+    
+    /* Barra superior con el interruptor */
+    #top-bar {
+      position: absolute; top: 10px; left: 10px; right: 10px;
+      display: flex; justify-content: space-between; align-items: center;
+      background: rgba(15, 20, 30, 0.88); padding: 10px 14px;
+      border-radius: 14px; border: 1px solid rgba(255,255,255,0.2);
+      color: white; z-index: 20;
+    }
+    .switch-box { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: bold; }
+    
+    /* Estilo del interruptor */
+    .switch { position: relative; display: inline-block; width: 52px; height: 28px; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0;
+      background-color: #444; transition: .3s; border-radius: 28px;
+    }
+    .slider:before {
+      position: absolute; content: ""; height: 20px; width: 20px; left: 4px; bottom: 4px;
+      background-color: white; transition: .3s; border-radius: 50%;
+    }
+    input:checked + .slider { background-color: #00d2ff; }
+    input:checked + .slider:before { transform: translateX(24px); }
+
+    /* Botones flotantes inferiores para modo sin cámara */
+    #controles-tactiles {
+      position: absolute; bottom: 15px; left: 15px; display: flex; gap: 10px; z-index: 20;
+    }
+    .btn-hud {
+      background: rgba(20, 28, 45, 0.9); color: white; border: 1px solid #00d2ff;
+      padding: 10px 14px; border-radius: 12px; font-size: 13px; font-weight: bold;
+    }
+    .btn-hud.activo { background: #00d2ff; color: #000; }
+
+    #cam-preview {
+      position: absolute; bottom: 15px; right: 15px; width: 110px; height: 145px;
+      border: 2px solid #00d2ff; border-radius: 10px; transform: scaleX(-1);
+      display: none; z-index: 15; background: #000; object-fit: cover;
+    }
+    #estado { font-size: 12px; color: #ffcc00; text-align: right; max-width: 45%; }
+  </style>
+  <!-- Three.js para 3D -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <!-- MediaPipe Hands -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+  <div id="top-bar">
+    <div class="switch-box">
+      <span>📷 Cámara IA</span>
+      <label class="switch">
+        <input type="checkbox" id="toggle-cam">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div id="estado">Modo Táctil (Sin cámara)</div>
+  </div>
+
+  <div id="controles-tactiles">
+    <button class="btn-hud" id="btn-rotar">🔄 Girar Estudio: OFF</button>
+    <button class="btn-hud" id="btn-centrar">🎯 Centrar Vista</button>
+  </div>
+
+  <video id="video" playsinline muted></video>
+  <canvas id="cam-preview"></canvas>
+
+  <script>
+    const toggleCam = document.getElementById('toggle-cam');
+    const estadoEl = document.getElementById('estado');
+    const previewCanvas = document.getElementById('cam-preview');
+    const previewCtx = previewCanvas.getContext('2d');
+    const video = document.getElementById('video');
+    const btnRotar = document.getElementById('btn-rotar');
+    const btnCentrar = document.getElementById('btn-centrar');
+
+    let usarCamara = false;
+    let modoRotarTactil = false;
+
+    // --- 1. ESCENA 3D ---
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x121620);
+    scene.fog = new THREE.FogExp2(0x121620, 0.035);
+
+    const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 1.6, 3.6);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+    const spotLight = new THREE.SpotLight(0xffffff, 0.85);
+    spotLight.position.set(2, 5, 4);
+    scene.add(spotLight);
+
+    const grid = new THREE.GridHelper(20, 40, 0x00d2ff, 0x222938);
+    scene.add(grid);
+
+    const studioGroup = new THREE.Group();
+    scene.add(studioGroup);
+
+    // Atril 3D
+    const woodMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.7 });
+    const leg1 = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.5, 0.08), woodMat);
+    leg1.position.set(-0.6, 1.2, -0.12);
+    const leg2 = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.5, 0.08), woodMat);
+    leg2.position.set(0.6, 1.2, -0.12);
+    const tray = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.08, 0.2), woodMat);
+    tray.position.set(0, 0.8, 0.04);
+    studioGroup.add(leg1, leg2, tray);
+
+    // Lienzo
+    const paintCanvas = document.createElement('canvas');
+    paintCanvas.width = 800;
+    paintCanvas.height = 600;
+    const paintCtx = paintCanvas.getContext('2d');
+    paintCtx.fillStyle = '#f5f5f0';
+    paintCtx.fillRect(0, 0, paintCanvas.width, paintCanvas.height);
+
+    const canvasTexture = new THREE.CanvasTexture(paintCanvas);
+    const lienzoMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.9, 1.42),
+      new THREE.MeshStandardMaterial({ map: canvasTexture, roughness: 0.4 })
+    );
+    lienzoMesh.position.set(0, 1.58, 0);
+    lienzoMesh.name = 'LIENZO';
+    studioGroup.add(lienzoMesh);
+
+    // --- 2. PALETA Y HERRAMIENTAS ADAPTADAS A PANTALLA VERTICAL ---
+    const interactables = [lienzoMesh];
+    const colores = ['#ff2a55', '#ff9500', '#ffcc00', '#28cd41', '#007aff', '#af52de', '#111111', '#ffffff'];
+    let colorActual = '#ff2a55';
+    let herramientaActual = 'PINCEL';
+
+    // Colores arriba del lienzo para que entren bien en vertical en el celu
+    colores.forEach((hex, i) => {
+      const sphere = new THREE.Mesh(
+        new THREE.SphereGeometry(0.09, 20, 20),
+        new THREE.MeshStandardMaterial({ color: hex, roughness: 0.2 })
+      );
+      sphere.position.set(-0.85 + i * 0.24, 2.48, 0.1);
+      sphere.userData = { tipo: 'COLOR', valor: hex };
+      studioGroup.add(sphere);
+      interactables.push(sphere);
+    });
+
+    // Herramientas debajo del lienzo
+    function crearBoton(texto, xPos, tipoTool, colorFondo) {
+      const c = document.createElement('canvas');
+      c.width = 180; c.height = 70;
+      const cx = c.getContext('2d');
+      cx.fillStyle = colorFondo;
+      cx.fillRect(0, 0, 180, 70);
+      cx.strokeStyle = '#ffffff';
+      cx.lineWidth = 4;
+      cx.strokeRect(2, 2, 176, 66);
+      cx.fillStyle = '#ffffff';
+      cx.font = 'bold 24px sans-serif';
+      cx.textAlign = 'center';
+      cx.fillText(texto, 90, 44);
+
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.36, 0.14, 0.06),
+        new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c) })
+      );
+      mesh.position.set(xPos, 0.62, 0.15);
+      mesh.userData = { tipo: 'TOOL', valor: tipoTool };
+      studioGroup.add(mesh);
+      interactables.push(mesh);
+    }
+
+    crearBoton('PINCEL', -0.76, 'PINCEL', '#1e3a5f');
+    crearBoton('BROCHA', -0.38, 'BROCHA', '#1e3a5f');
+    crearBoton('SPRAY', 0.00, 'SPRAY', '#1e3a5f');
+    crearBoton('GOMA', 0.38, 'GOMA', '#3a2e2e');
+    crearBoton('LIMPIAR', 0.76, 'LIMPIAR', '#6e1414');
+
+    // Láser 3D
+    const laserMat = new THREE.LineBasicMaterial({ color: 0x00ffff });
+    const laserGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -5)]);
+    const laserLine = new THREE.Line(laserGeo, laserMat);
+    scene.add(laserLine);
+
+    // --- 3. FUNCIÓN DE PINTURA ---
+    let lastUV = null;
+
+    function pintarEnLienzo(uv) {
+      const x = uv.x * paintCanvas.width;
+      const y = (1 - uv.y) * paintCanvas.height;
+      paintCtx.lineCap = 'round';
+      paintCtx.lineJoin = 'round';
+
+      if (herramientaActual === 'PINCEL') {
+        paintCtx.strokeStyle = colorActual;
+        paintCtx.lineWidth = 8;
+        paintCtx.beginPath();
+        paintCtx.moveTo(lastUV ? lastUV.x * paintCanvas.width : x, lastUV ? (1 - lastUV.y) * paintCanvas.height : y);
+        paintCtx.lineTo(x, y);
+        paintCtx.stroke();
+      } else if (herramientaActual === 'BROCHA') {
+        paintCtx.strokeStyle = colorActual;
+        paintCtx.lineWidth = 28;
+        paintCtx.globalAlpha = 0.75;
+        paintCtx.beginPath();
+        paintCtx.moveTo(lastUV ? lastUV.x * paintCanvas.width : x, lastUV ? (1 - lastUV.y) * paintCanvas.height : y);
+        paintCtx.lineTo(x, y);
+        paintCtx.stroke();
+        paintCtx.globalAlpha = 1.0;
+      } else if (herramientaActual === 'SPRAY') {
+        paintCtx.fillStyle = colorActual;
+        for (let i = 0; i < 35; i++) {
+          const ang = Math.random() * Math.PI * 2;
+          const dist = Math.random() * 26;
+          paintCtx.fillRect(x + Math.cos(ang) * dist, y + Math.sin(ang) * dist, 2.2, 2.2);
+        }
+      } else if (herramientaActual === 'GOMA') {
+        paintCtx.strokeStyle = '#f5f5f0';
+        paintCtx.lineWidth = 36;
+        paintCtx.beginPath();
+        paintCtx.moveTo(lastUV ? lastUV.x * paintCanvas.width : x, lastUV ? (1 - lastUV.y) * paintCanvas.height : y);
+        paintCtx.lineTo(x, y);
+        paintCtx.stroke();
+      }
+
+      lastUV = { x: uv.x, y: uv.y };
+      canvasTexture.needsUpdate = true;
+    }
+
+    const raycaster = new THREE.Raycaster();
+
+    function procesarPuntero(normX, normY, accionActiva) {
+      const ndcX = (normX * 2) - 1;
+      const ndcY = -(normY * 2) + 1;
+
+      raycaster.setFromCamera({ x: ndcX, y: ndcY }, camera);
+      const intersects = raycaster.intersectObjects(interactables);
+      const origenMano = new THREE.Vector3(ndcX * 0.8, 1.4 + ndcY * 0.6, 2.2);
+
+      laserMat.color.set(accionActiva ? colorActual : 0x00ffff);
+
+      if (intersects.length > 0) {
+        const hit = intersects[0];
+        laserGeo.setFromPoints([origenMano, hit.point]);
+
+        if (accionActiva) {
+          const obj = hit.object;
+          if (obj.name === 'LIENZO' && hit.uv) {
+            pintarEnLienzo(hit.uv);
+          } else if (obj.userData.tipo === 'COLOR') {
+            colorActual = obj.userData.valor;
+            if (herramientaActual === 'GOMA') herramientaActual = 'PINCEL';
+            estadoEl.innerText = `Color elegido (${herramientaActual})`;
+            lastUV = null;
+          } else if (obj.userData.tipo === 'TOOL') {
+            if (obj.userData.valor === 'LIMPIAR') {
+              paintCtx.fillStyle = '#f5f5f0';
+              paintCtx.fillRect(0, 0, paintCanvas.width, paintCanvas.height);
+              canvasTexture.needsUpdate = true;
+              estadoEl.innerText = 'Lienzo limpio';
+            } else {
+              herramientaActual = obj.userData.valor;
+              estadoEl.innerText = `Herramienta: ${herramientaActual}`;
+            }
+            lastUV = null;
+          }
+        } else {
+          lastUV = null;
+        }
+      } else {
+        const fin = raycaster.ray.origin.clone().add(raycaster.ray.direction.clone().multiplyScalar(5));
+        laserGeo.setFromPoints([origenMano, fin]);
+        lastUV = null;
+      }
+    }
+
+    // --- 4. MODO SIN CÁMARA (TÁCTIL DIRECTO EN EL CELU) ---
+    let tocando = false;
+    let prevTouchX = null;
+
+    btnRotar.addEventListener('click', () => {
+      modoRotarTactil = !modoRotarTactil;
+      btnRotar.innerText = modoRotarTactil ? '🔄 Girar Estudio: ON' : '🔄 Girar Estudio: OFF';
+      btnRotar.classList.toggle('activo', modoRotarTactil);
+      estadoEl.innerText = modoRotarTactil ? 'Desliza para girar 3D' : `Modo Táctil (${herramientaActual})`;
+    });
+
+    btnCentrar.addEventListener('click', () => {
+      studioGroup.rotation.y = 0;
+    });
+
+    window.addEventListener('touchstart', (e) => {
+      if (usarCamara || e.target.tagName === 'BUTTON' || e.target.tagName === 'INPUT' || e.target.classList.contains('slider')) return;
+      tocando = true;
+      const t = e.touches[0];
+      prevTouchX = t.clientX;
+      if (!modoRotarTactil) {
+        procesarPuntero(t.clientX / window.innerWidth, t.clientY / window.innerHeight, true);
+      }
+    });
+
+    window.addEventListener('touchmove', (e) => {
+      if (usarCamara || !tocando) return;
+      const t = e.touches[0];
+      if (modoRotarTactil) {
+        const dx = (t.clientX - prevTouchX) / window.innerWidth;
+        studioGroup.rotation.y += dx * 4;
+        prevTouchX = t.clientX;
+      } else {
+        procesarPuntero(t.clientX / window.innerWidth, t.clientY / window.innerHeight, true);
+      }
+    });
+
+    window.addEventListener('touchend', () => {
+      tocando = false;
+      lastUV = null;
+      prevTouchX = null;
+    });
+
+    // --- 5. MODO CON CÁMARA IA (INTERRUPTOR) ---
+    let streamCamara = null;
+    let animCamId = null;
+    let smoothX = 0.5, smoothY = 0.5, prevFistX = null;
+
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 0, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+
+    hands.onResults((results) => {
+      if (!usarCamara) return;
+      previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+      previewCtx.drawImage(results.image, 0, 0, previewCanvas.width, previewCanvas.height);
+
+      if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const lm = results.multiHandLandmarks[0];
+        const indexTip = lm[8], thumbTip = lm[4], middleTip = lm[12], ringTip = lm[16], wrist = lm[0];
+
+        smoothX = smoothX * 0.6 + (1 - indexTip.x) * 0.4;
+        smoothY = smoothY * 0.6 + indexTip.y * 0.4;
+
+        const gatillo = Math.hypot(indexTip.x - thumbTip.x, indexTip.y - thumbTip.y) < 0.06;
+        const esPuno = Math.hypot(middleTip.x - wrist.x, middleTip.y - wrist.y) < 0.22 &&
+                       Math.hypot(ringTip.x - wrist.x, ringTip.y - wrist.y) < 0.22;
+
+        if (esPuno) {
+          estadoEl.innerText = '✊ Girando 3D...';
+          lastUV = null;
+          if (prevFistX !== null) studioGroup.rotation.y += (smoothX - prevFistX) * 3.5;
+          prevFistX = smoothX;
+        } else {
+          prevFistX = null;
+          estadoEl.innerText = gatillo ? `🤏 Pintando (${herramientaActual})` : `☝️ Apuntando`;
+          procesarPuntero(smoothX, smoothY, gatillo);
+        }
+      } else {
+        estadoEl.innerText = '✋ Muestra tu mano';
+        lastUV = null;
+      }
+    });
+
+    async function bucleCamara() {
+      if (!usarCamara) return;
+      if (video.readyState >= 2) {
+        await hands.send({ image: video });
+      }
+      animCamId = requestAnimationFrame(bucleCamara);
+    }
+
+    toggleCam.addEventListener('change', async () => {
+      usarCamara = toggleCam.checked;
+      if (usarCamara) {
+        estadoEl.innerText = 'Iniciando cámara...';
+        try {
+          streamCamara = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 480, height: 640 } });
+          video.srcObject = streamCamara;
+          await video.play();
+          previewCanvas.style.display = 'block';
+          document.getElementById('controles-tactiles').style.display = 'none';
+          bucleCamara();
+        } catch (err) {
+          estadoEl.innerText = 'Error al abrir cámara';
+          toggleCam.checked = false;
+          usarCamara = false;
+        }
+      } else {
+        // Apagar cámara por completo
+        if (animCamId) cancelAnimationFrame(animCamId);
+        if (streamCamara) {
+          streamCamara.getTracks().forEach(track => track.stop());
+          streamCamara = null;
+        }
+        previewCanvas.style.display = 'none';
+        document.getElementById('controles-tactiles').style.display = 'flex';
+        estadoEl.innerText = 'Modo Táctil (Sin cámara)';
+      }
+    });
+
+    // --- 6. RENDER LOOP ---
+    function animate() {
+      requestAnimationFrame(animate);
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
